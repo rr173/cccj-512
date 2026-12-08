@@ -1,0 +1,9 @@
+include .flake8
+include CHANGELOG
+include README.rst
+include AUTHORS
+include setup.py
+include tox.ini
+include LICENSE
+recursive-include testing *.py
+graft testing

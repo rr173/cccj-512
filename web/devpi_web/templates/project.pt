@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+    <head>
+        <title>${title}</title>
+        <metal:head use-macro="request.macros['head']" />
+    </head>
+    <body>
+        <metal:search use-macro="request.macros['navigation']" />
+        <div id="content">
+        <h1>${title}</h1>
+
+        <p class="projectnavigation" tal:condition="nav_links">
+            <span tal:repeat="link nav_links"><a tal:attributes="class link.get('css_class')" href="${link.url}">${link.title}</a></span>
+        </p>
+        <metal:mergeinfo use-macro="request.macros['merge_info']" />
+        <metal:projectrefresh use-macro="request.macros['project_refresh']" />
+
+        <p tal:condition="latest_version">Latest version on stage is: <a href="${latest_url}">${latest_version}</a></p>
+
+        <p tal:define="summary latest_version_data.get('summary')"
+           tal:condition="summary">${summary}</p>
+
+        <table class="versions" tal:condition="versions">
+            <thead>
+                <tr>
+                    <th>Index</th>
+                    <th>Version</th>
+                    <th>Documentation</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr tal:repeat="version versions">
+                    <td><a href="${version.index_url}">${version.index_title}</a></td>
+                    <td><a href="${version.url}">${version.title}</a></td>
+                    <td>
+                        <a tal:condition="version.docs" href="${version.docs.url}">${version.docs.title}</a>
+                        <span tal:condition="version.docs">(<a href="${version.docs.zip_url}">Download</a>)</span>
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+        </div>
+        <metal:footer use-macro="request.macros['footer']" />
+    </body>
+</html>

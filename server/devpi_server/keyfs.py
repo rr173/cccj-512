@@ -338,6 +338,12 @@ class KeyFS:
         # history compaction engine uses it to protect pre-compaction views.
         self._history_readers: weakref.WeakSet[Transaction] = weakref.WeakSet()
         self._history_engine = None
+        # Callbacks invoked (with the target serial) inside the history
+        # compaction write lock before any changelog row is removed.  A
+        # raising callback aborts the compaction.  Used by the audit ledger to
+        # guarantee its independent copy of unconfirmed changes is durable
+        # before KeyFS history may be pruned.
+        self._pre_compaction_hooks: list[Callable[[int], None]] = []
         self.notifier = TxNotificationThread(self)
         self._storage = IStorage(
             storage(
@@ -537,6 +543,18 @@ class KeyFS:
         if self._history_engine is None:
             return self.history
         return self._history_engine
+
+    def add_pre_compaction_hook(self, hook: Callable[[int], None]) -> None:
+        """Register ``hook(target_serial)`` run before history is rewritten.
+
+        The hook runs inside the compaction's write lock; raising aborts the
+        compaction while the original history stays intact.
+        """
+        self._pre_compaction_hooks.append(hook)
+
+    def run_pre_compaction_hooks(self, target_serial: int) -> None:
+        for hook in list(self._pre_compaction_hooks):
+            hook(target_serial)
 
     def history_compaction_status(self) -> dict:
         """Return the current compaction state and the readable lower bound."""

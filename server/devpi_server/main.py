@@ -477,6 +477,19 @@ class XOM:
         return HistoryCompactionManager(self)
 
     @cached_property
+    def audit_ledger_manager(self):
+        from .audit_ledger import AuditLedgerManager
+
+        # The resolver is only used to validate an index name from an HTTP
+        # view, which always runs inside the request tween's open KeyFS
+        # transaction, so RootModel.getstage() can read through that ambient
+        # transaction without opening a second one.
+        return AuditLedgerManager(
+            self.keyfs,
+            model_resolver=lambda: RootModel(self),
+        )
+
+    @cached_property
     def keyfs(self) -> KeyFS:
         from devpi_server.model import add_keys
         keyfs = KeyFS(
@@ -743,6 +756,7 @@ class XOM:
         pyramid_config.scan("devpi_server.views")
         pyramid_config.include("devpi_server.migration_views")
         pyramid_config.include("devpi_server.history_views")
+        pyramid_config.include("devpi_server.audit_views")
         app = pyramid_config.make_wsgi_app()
         app = OutsideURLMiddleware(app, self)
         from .migration_proxy import MigrationProxyMiddleware
@@ -755,6 +769,18 @@ class XOM:
         except Exception:  # noqa: BLE001
             self.log.exception("Could not start migration manager")
         # Recover/finish any history compaction interrupted by a restart.
+        try:
+            audit_manager = self.audit_ledger_manager
+            # The audit gate blocks compaction until the ledger has its own
+            # durable copy of every serial that may be pruned.
+            self.keyfs.add_pre_compaction_hook(
+                audit_manager.ensure_durable_through
+            )
+            # Backfill serials committed before an earlier process exited so
+            # readers resume exactly from the last confirmed position.
+            audit_manager.reconcile()
+        except Exception:  # noqa: BLE001
+            self.log.exception("Could not start audit change ledger")
         try:
             self.history_compaction_manager.start()
         except Exception:  # noqa: BLE001

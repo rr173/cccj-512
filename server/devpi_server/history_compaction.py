@@ -638,6 +638,12 @@ class HistoryCompactionEngine:
             #    prefix rows we are about to remove are no longer needed.
             self._wait_notifier_drained(S)
 
+            # 1b) External durability gates (e.g. the audit change ledger) must
+            #     have independently persisted every serial up to S before we
+            #     are allowed to remove the only KeyFS copy of that history.
+            #     A raising hook aborts the compaction; nothing has changed yet.
+            self.keyfs.run_pre_compaction_hooks(S)
+
             # 2) Protect every read transaction that is already open below S.
             protected: list[tuple[Transaction, int]] = []
             for tx in list(self.keyfs._history_readers):

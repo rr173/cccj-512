@@ -441,6 +441,19 @@ class XOM:
         return FileStore(self.keyfs)
 
     @cached_property
+    def migration_registry(self):
+        from .migration import MigrationRegistry
+
+        return MigrationRegistry(self)
+
+    @cached_property
+    def migration_manager(self):
+        from .migration import MigrationManager
+
+        manager = MigrationManager(self)
+        return manager
+
+    @cached_property
     def keyfs(self) -> KeyFS:
         from devpi_server.model import add_keys
         keyfs = KeyFS(
@@ -702,8 +715,19 @@ class XOM:
         pyramid_config.add_request_method(route_url)
         # XXX end hack
         pyramid_config.scan("devpi_server.views")
+        pyramid_config.include("devpi_server.migration_views")
         app = pyramid_config.make_wsgi_app()
-        return OutsideURLMiddleware(app, self)
+        app = OutsideURLMiddleware(app, self)
+        from .migration_proxy import MigrationProxyMiddleware
+
+        app = MigrationProxyMiddleware(app, self, pyramid_config.registry)
+        # Load persisted migration routes (done in the registry constructor)
+        # and resume any migration jobs left non-terminal by a previous run.
+        try:
+            self.migration_manager.start()
+        except Exception:  # noqa: BLE001
+            self.log.exception("Could not start migration manager")
+        return app
 
     def is_master(self):
         warnings.warn(

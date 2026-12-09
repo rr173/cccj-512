@@ -73,6 +73,8 @@ devpi-import = "devpi_server.importexport:import_"
 devpi-init = "devpi_server.init:init"
 devpi-passwd = "devpi_server.passwd:passwd"
 devpi-server = "devpi_server.main:main"
+devpi-migrate = "devpi_server.migration_cli:main"
+devpi-migrate-index = "devpi_server.migration_cli:main"
 
 
 [project.entry-points.devpi_server]

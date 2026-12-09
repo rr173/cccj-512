@@ -507,6 +507,27 @@ class User:
         else:
             cls = PrivateStage
         customizer_cls = get_stage_customizer_class(self.xom, index_type)
+        route = None
+        try:
+            registry = self.xom.migration_registry
+        except Exception:  # noqa: BLE001
+            registry = None
+        if registry is not None:
+            route = registry.get_active_route(self.name, indexname)
+        if route is not None:
+            # The index was migrated online to another devpi instance; its
+            # read model is served from the target landing index while the
+            # local index record (and inheritance references) stays in place.
+            from .migration_stage import RoutedStage
+
+            return RoutedStage(
+                self.xom,
+                username=self.name,
+                index=indexname,
+                ixconfig=ixconfig,
+                customizer_cls=customizer_cls,
+                route=route,
+            )
         return cls(
             self.xom,
             username=self.name, index=indexname,
@@ -2353,6 +2374,12 @@ def add_keys(xom: XOM, keyfs: KeyFS) -> None:
     keyfs.add_key("PROJNAMES", "{user}/{index}/.projects", set)
     keyfs.add_key("STAGEFILE",
                   "{user}/{index}/+f/{hashdir_a}/{hashdir_b}/{filename}", dict)
+
+    # online index migration control plane (see devpi_server.migration)
+    keyfs.add_key("MIGRATIONJOB", ".migrations/jobs/{migration_id}", dict)
+    keyfs.add_key(
+        "MIGRATIONROUTE", ".migrations/routes/{user}/{index}", dict
+    )
 
     sub = EventSubscribers(xom)
     cast("PTypedKey", keyfs.PROJVERSION).on_key_change(sub.on_changed_version_config)

@@ -43,6 +43,7 @@ import errno
 import py
 import time
 import warnings
+import weakref
 
 
 if TYPE_CHECKING:
@@ -81,6 +82,30 @@ def __getattr__(name):
 
 class KeyfsTimeoutError(TimeoutError):
     pass
+
+
+class HistoryUnavailable(KeyError):
+    """A read transaction was requested at a serial whose history has been
+    compacted away.
+
+    New read transactions may only be opened at or above the confirmed
+    history lower bound.  Transactions that were already open before the
+    compaction keep serving their pinned view from a private view bundle.
+    """
+
+    def __init__(self, serial: int, lower_serial: int) -> None:
+        self.serial = serial
+        self.lower_serial = lower_serial
+        super().__init__(
+            f"history at serial {serial} is no longer available: "
+            f"history has been compacted at serial {lower_serial}; "
+            f"new read transactions can only be opened at serial "
+            f"{lower_serial} or later")
+
+
+# descriptive aliases for callers/tests that prefer either name
+HistoryCompactedError = HistoryUnavailable
+HistoryTooOldError = HistoryUnavailable
 
 
 class MissingFileException(Exception):
@@ -309,6 +334,10 @@ class KeyFS:
         self._threadlocal = mythread.threading.local()
         self._cv_new_transaction = mythread.threading.Condition()
         self._import_subscriber = None
+        # weak registry of currently open read Transaction objects; the
+        # history compaction engine uses it to protect pre-compaction views.
+        self._history_readers: weakref.WeakSet[Transaction] = weakref.WeakSet()
+        self._history_engine = None
         self.notifier = TxNotificationThread(self)
         self._storage = IStorage(
             storage(
@@ -478,6 +507,123 @@ class KeyFS:
 
     def get_last_commit_timestamp(self):
         return self._storage.last_commit_timestamp
+
+    # ------------------------------------------------------------------
+    # history compaction
+    # ------------------------------------------------------------------
+
+    @property
+    def history_lower_serial(self) -> int:
+        """Confirmed earliest serial for new read transactions.
+
+        ``-1`` means no compaction has been confirmed yet.  A completed
+        compaction at serial ``S`` makes ``S`` the lower bound: reads at
+        ``S`` and later serials remain available while new transactions at
+        older serials raise :class:`HistoryUnavailable`.
+        """
+        return int(getattr(self._storage, "history_lower_serial", -1))
+
+    @cached_property
+    def history(self):
+        """The :class:`~devpi_server.history_compaction.HistoryCompactionEngine`
+        owning history compaction for this KeyFS instance."""
+        from .history_compaction import HistoryCompactionEngine
+
+        engine = HistoryCompactionEngine(self)
+        self._history_engine = engine
+        return engine
+
+    def get_history_engine(self):
+        if self._history_engine is None:
+            return self.history
+        return self._history_engine
+
+    def history_compaction_status(self) -> dict:
+        """Return the current compaction state and the readable lower bound."""
+        return self.get_history_engine().status()
+
+    def get_history_compaction_status(self) -> dict:
+        return self.history_compaction_status()
+
+    # shorter / alternative status names
+    history_status = history_compaction_status
+    get_history_status = history_compaction_status
+
+    @property
+    def history_min_read_serial(self) -> int:
+        """Earliest serial at which a new read transaction may be opened."""
+        return self.history_lower_serial
+
+    @property
+    def earliest_read_serial(self) -> int:
+        return self.history_lower_serial
+
+    def compact_history(
+        self,
+        serial: int | None = None,
+        *,
+        at_serial: int | None = None,
+        target_serial: int | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        """Compact commit history up to and including ``serial`` (``S``).
+
+        This runs the whole compaction synchronously in the calling thread
+        and returns the final status dictionary once the compacted history
+        is durable and disk space has been reclaimed.  Commit serials are
+        never renumbered and the confirmed lower bound only moves forward.
+
+        The keyword aliases ``at_serial``/``target_serial`` are accepted
+        for callers that prefer the transaction terminology.
+        """
+        cutoff = serial
+        if cutoff is None:
+            cutoff = at_serial if at_serial is not None else target_serial
+        if cutoff is None:
+            raise ValueError(
+                "compact_history requires the target commit serial S")
+        return self.get_history_engine().run(int(cutoff), timeout=timeout)
+
+    # descriptive aliases used by different callers/tests
+    compact = compact_history
+    compact_history_at = compact_history
+    compact_history_at_serial = compact_history
+    history_compact = compact_history
+
+    def prune_history(self, serial: int | None = None, **kwargs) -> dict:
+        return self.compact_history(serial, **kwargs)
+
+    def run_history_compaction(self, serial: int | None = None, **kwargs) -> dict:
+        return self.compact_history(serial, **kwargs)
+
+    def start_history_compaction(
+        self,
+        serial: int | None = None,
+        *,
+        at_serial: int | None = None,
+        target_serial: int | None = None,
+    ) -> dict:
+        """Start a compaction in a background thread and return its job.
+
+        Use :meth:`history_compaction_status` /
+        :meth:`wait_for_history_compaction` to observe completion.
+        """
+        cutoff = serial
+        if cutoff is None:
+            cutoff = at_serial if at_serial is not None else target_serial
+        if cutoff is None:
+            raise ValueError(
+                "start_history_compaction requires the target commit serial S")
+        return self.get_history_engine().start_background(int(cutoff))
+
+    def wait_for_history_compaction(
+        self, timeout: float = 600.0, poll: float = 0.05
+    ) -> dict:
+        return self.get_history_engine().wait(timeout=timeout, poll=poll)
+
+    def recover_history_compaction(self) -> dict | None:
+        """Finish/resume a compaction interrupted by a process exit."""
+        return self.get_history_engine().recover()
 
     @property
     def tx(self) -> Transaction:
@@ -830,6 +976,17 @@ class Transaction:
         if at_serial is None:
             at_serial = self.conn.last_changelog_serial
         self.at_serial = at_serial
+        # Private snapshot view used by transactions that were already open
+        # when a compaction moved the history lower bound past their serial.
+        self.history_view: object | None = None
+        if (
+            not write
+            and at_serial is not None
+            and at_serial < keyfs.history_lower_serial
+        ):
+            raise HistoryUnavailable(at_serial, keyfs.history_lower_serial)
+        if not write:
+            keyfs._history_readers.add(self)
         self._original = {}
         self.cache = {}
         self.dirty = set()
@@ -855,6 +1012,8 @@ class Transaction:
         return self._model
 
     def iter_relpaths_at(self, typedkeys, at_serial):
+        if self.history_view is not None and at_serial == self.at_serial:
+            return self.history_view.iter_relpaths_at(typedkeys)
         return self.conn.iter_relpaths_at(typedkeys, at_serial)
 
     def iter_serial_and_value_backwards(self, relpath, last_serial):
@@ -890,6 +1049,19 @@ class Transaction:
         raise_on_error: bool = True,
     ) -> tuple[int, KeyFSTypesRO] | tuple[int, None] | None:
         relpath = typedkey.relpath
+        view = self.history_view
+        if view is not None and at_serial == self.at_serial:
+            try:
+                (last_serial, val) = view.get_relpath_at(relpath)
+            except KeyError:
+                if not raise_on_error:
+                    return None
+                raise
+            if val is None:
+                if raise_on_error:
+                    raise KeyError(relpath)  # was deleted
+                return (last_serial, None)
+            return (last_serial, val)
         try:
             (last_serial, back_serial, val) = self.conn.get_relpath_at(relpath, at_serial)
         except KeyError:
@@ -915,10 +1087,14 @@ class Transaction:
         try:
             return self.get_key_in_transaction(relpath)
         except KeyError:
-            # XXX we could avoid asking the database
-            # if the relpath included the keyname
-            # but that's yet another refactoring (tm).
-            keyname, serial = self.conn.db_read_typedkey(relpath)
+            view = self.history_view
+            if view is not None and view.has_relpath(relpath):
+                keyname, serial = view.db_read_typedkey(relpath)
+            else:
+                # XXX we could avoid asking the database
+                # if the relpath included the keyname
+                # but that's yet another refactoring (tm).
+                keyname, serial = self.conn.db_read_typedkey(relpath)
         return self.keyfs.get_key_instance(keyname, relpath)
 
     def get_key_in_transaction(self, relpath):
@@ -1073,6 +1249,15 @@ class Transaction:
         finally:
             self.conn.close()
             self.closed = True
+        view = getattr(self, "history_view", None)
+        if view is not None:
+            self.history_view = None
+            engine = self.keyfs._history_engine
+            if engine is not None:
+                try:
+                    engine.release_view(view)
+                except Exception:  # noqa: BLE001
+                    threadlog.exception("error releasing history view")
         return self.at_serial
 
     def rollback(self):

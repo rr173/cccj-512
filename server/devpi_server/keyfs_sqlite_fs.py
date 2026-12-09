@@ -32,6 +32,12 @@ class Storage(BaseStorage):
                     keyname TEXT,
                     serial INTEGER
                 )
+            """,
+            history_meta="""
+                CREATE TABLE history_meta (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
             """))
 
 

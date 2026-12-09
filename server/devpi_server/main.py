@@ -454,6 +454,12 @@ class XOM:
         return manager
 
     @cached_property
+    def history_compaction_manager(self):
+        from .history_compaction import HistoryCompactionManager
+
+        return HistoryCompactionManager(self)
+
+    @cached_property
     def keyfs(self) -> KeyFS:
         from devpi_server.model import add_keys
         keyfs = KeyFS(
@@ -716,6 +722,7 @@ class XOM:
         # XXX end hack
         pyramid_config.scan("devpi_server.views")
         pyramid_config.include("devpi_server.migration_views")
+        pyramid_config.include("devpi_server.history_views")
         app = pyramid_config.make_wsgi_app()
         app = OutsideURLMiddleware(app, self)
         from .migration_proxy import MigrationProxyMiddleware
@@ -727,6 +734,11 @@ class XOM:
             self.migration_manager.start()
         except Exception:  # noqa: BLE001
             self.log.exception("Could not start migration manager")
+        # Recover/finish any history compaction interrupted by a restart.
+        try:
+            self.history_compaction_manager.start()
+        except Exception:  # noqa: BLE001
+            self.log.exception("Could not start history compaction manager")
         return app
 
     def is_master(self):

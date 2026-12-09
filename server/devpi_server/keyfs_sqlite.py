@@ -28,6 +28,7 @@ import contextlib
 import os
 import shutil
 import sqlite3
+import threading
 import time
 
 
@@ -388,7 +389,72 @@ class BaseStorage(object):
         self._changelog_cache = LRUCache(changelog_cache_size)  # is thread safe
         self._relpath_cache = LRUCache(relpath_cache_size)  # is thread safe
         self.last_commit_timestamp = time.time()
+        # Confirmed history compaction lower bound.  -1 means no compaction
+        # has ever been confirmed and every committed serial is readable.
+        # The durable value lives in the ``history_meta`` table and is loaded
+        # again when the storage is reopened.
+        self._history_lower_serial = -1
+        self._history_lock = threading.RLock()
         self.ensure_tables_exist()
+        self._history_lower_serial = self._read_history_lower_serial()
+
+    def _read_history_lower_serial(self):
+        try:
+            value = self.history_meta_get("lower_serial")
+        except sqlite3.Error:
+            return -1
+        if value is None:
+            return -1
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+
+    @property
+    def history_lower_serial(self):
+        """Earliest serial at which a *new* read transaction may be opened."""
+        return self._history_lower_serial
+
+    def history_meta_get(self, key):
+        with self.get_connection(closing=True, write=False) as conn:
+            row = conn.fetchone(
+                "SELECT value FROM history_meta WHERE key = ?", (key,))
+            return None if row is None else row[0]
+
+    def history_meta_set(self, key, value, *, conn=None):
+        sql = (
+            "INSERT INTO history_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        if conn is not None:
+            conn.execute(sql, (key, str(value)))
+        else:
+            with self.get_connection(closing=True, write=True) as write_conn:
+                write_conn.execute(sql, (key, str(value)))
+                write_conn.commit()
+
+    def clear_caches(self):
+        """Drop the shared deserialization caches after a history rewrite."""
+        self._changelog_cache.clear()
+        self._relpath_cache.clear()
+
+    def vacuum(self):
+        """Rebuild the database file so deleted history pages are returned
+        to the operating system.  Must run outside of a transaction."""
+        sqlconn = sqlite3.connect(
+            self.sqlpath.strpath, timeout=120, isolation_level=None)
+        try:
+            sqlconn.execute("PRAGMA busy_timeout = 120000")
+            for attempt in range(5):
+                try:
+                    sqlconn.execute("VACUUM")
+                    break
+                except sqlite3.OperationalError as e:
+                    if "locked" not in str(e).lower() or attempt == 4:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
+        finally:
+            sqlconn.close()
 
     def _get_sqlconn_uri_kw(self, uri):
         return sqlite3.connect(
@@ -553,6 +619,12 @@ class Storage(BaseStorage):
                     path TEXT PRIMARY KEY,
                     size INTEGER NOT NULL,
                     data BLOB NOT NULL
+                )
+            """,
+            history_meta="""
+                CREATE TABLE history_meta (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
                 )
             """))
 

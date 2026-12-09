@@ -75,6 +75,7 @@ devpi-passwd = "devpi_server.passwd:passwd"
 devpi-server = "devpi_server.main:main"
 devpi-migrate = "devpi_server.migration_cli:main"
 devpi-migrate-index = "devpi_server.migration_cli:main"
+devpi-history-compact = "devpi_server.history_cli:main"
 
 
 [project.entry-points.devpi_server]

@@ -303,6 +303,11 @@ class XOM:
         self.polling_replicas = {}
         self._stagecache = {}
         self._stagecache_lock = threading.Lock()
+        # per-target locks serialize atomic batch wheel uploads, so two
+        # concurrent batches for the same empty version can never interleave
+        # while unrelated batches can still proceed in parallel
+        self._batch_locks: dict[tuple, threading.Lock] = {}
+        self._batch_locks_guard = threading.Lock()
         if self.is_replica():
             from devpi_server.replica import ReplicaThread
             from devpi_server.replica import register_key_subscribers
@@ -392,6 +397,18 @@ class XOM:
         """ delete all singletones for the given indexpath """
         with self._stagecache_lock:
             self._stagecache.pop(indexpath, None)
+
+    def get_batch_upload_lock(self, key: tuple) -> threading.Lock:
+        """Return a process-wide lock for one batch target.
+
+        Batches addressing different project versions are independent and run
+        in parallel, while two batches for the same target are serialized.
+        """
+        with self._batch_locks_guard:
+            lock = self._batch_locks.get(key)
+            if lock is None:
+                lock = self._batch_locks[key] = threading.Lock()
+            return lock
 
     @cached_property
     def supported_features(self):
@@ -666,6 +683,9 @@ class XOM:
         pyramid_config.add_route(
             "/{user}/{index}/+simple/{project}/refresh",
             "/{user:[^+/]+}/{index:[^+/]+}/+simple/{project:[^+/]+}/refresh")
+        pyramid_config.add_route(
+            "/{user}/{index}/+batch/{project}/{version}",
+            "/{user:[^+/]+}/{index:[^+/]+}/+batch/{project:[^+/]+}/{version:[^/]+}")
         pyramid_config.add_route(
             "/{user}/{index}/{project}/{version}",
             "/{user:[^+/]+}/{index:[^+/]+}/{project:[^+/]+}/{version:[^/]+/?}")

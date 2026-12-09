@@ -281,7 +281,18 @@ def tween_keyfs_transaction(handler, registry):
     is_replica = registry["xom"].is_replica()
 
     def request_tx_handler(request):
-        write = is_mutating_http_method(request.method) and not is_replica
+        # batch uploads validate and spool the whole request before opening
+        # their short write transaction themselves, so they must not hold a
+        # database write lock while receiving potentially huge request bodies
+        is_batch_upload = (
+            request.method == "POST"
+            and "/+batch/" in request.path_info
+        )
+        write = (
+            is_mutating_http_method(request.method)
+            and not is_replica
+            and not is_batch_upload
+        )
         transaction_method = (
             keyfs.write_transaction
             if write else
@@ -585,6 +596,11 @@ class PyPIView:
             if stage.ixconfig["type"] != "mirror":
                 api["pypisubmit"] = request.route_url(
                     "/{user}/{index}/", user=stage.username, index=stage.index)
+                api["wheelbatch"] = (
+                    request.route_url(
+                        "/{user}/{index}/",
+                        user=stage.username, index=stage.index)
+                    + "+batch/{project}/{version}")
         apireturn(200, type="apiconfig", result=api)
 
     def _auth_check_request(self, request):
@@ -1414,6 +1430,93 @@ class PyPIView:
         link.add_log(
             'upload', request.authenticated_userid, dst=stage.name)
         return Response("")
+
+    @view_config(
+        route_name="/{user}/{index}/+batch/{project}/{version}",
+        request_method="POST")
+    def batch_submit_wheels(self) -> Response:
+        """Atomically publish the complete set of wheels for one version.
+
+        The request body is a ZIP archive containing the raw wheel files.
+        Either the whole batch becomes visible at once or the version is
+        left completely untouched.
+        """
+        from . import batch
+        request = self.request
+        xom = self.xom
+        if xom.is_replica():
+            abort(request, 405, "cannot upload to a replica")
+        stage = self.context.stage
+        if not hasattr(stage, "store_releasefile"):
+            abort_submit(request, 404, "cannot submit to mirror index")
+        stage = cast("PrivateStage", stage)
+        if not request.has_permission("upload"):
+            if not request.authenticated_userid:
+                response = HTTPUnauthorized()
+                response.headers.update(forget(request))
+                return response
+            abort_submit(request, 403, "no permission to submit")
+        project_input = request.matchdict["project"]
+        abort_if_invalid_project(request, project_input)
+        project = normalize_name(project_input)
+        version = ensure_unicode(request.matchdict["version"])
+        if not version:
+            abort_submit(request, 400, "a version is required")
+        content_type = (request.content_type or "").split(";", 1)[0].strip()
+        if content_type not in ("application/zip", "application/x-zip-compressed",
+                                "application/octet-stream"):
+            abort_submit(
+                request, 415,
+                "batch upload requires an application/zip request body")
+        # Phase A: receive, spool and fully validate the batch without
+        # touching the keyfs.  Any failure here is invisible to other
+        # requests and the process keeps serving valid packages afterwards.
+        base_tmpdir = str(xom.config.server_path)
+        prepared: list[batch.PreparedWheel] = []
+        created = False
+        links: list = []
+        tmpdir: str | None = None
+        try:
+            try:
+                tmpdir, prepared = batch.stage_batch_to_tempdir(
+                    request.body_file, project, version, base_tmpdir)
+                # Phase B: re-check the version state and publish atomically.
+                # The per-target lock makes sure two concurrent batches aimed
+                # at the same empty version can never interleave; the
+                # restarted write transaction additionally serializes at
+                # database level and is committed/rolled back by the
+                # surrounding tween, also when abort_submit raises below.
+                batch_key = (stage.name, str(project), version)
+                with xom.get_batch_upload_lock(batch_key):
+                    xom.keyfs.restart_as_write_transaction()
+                    created, links = batch.publish_batch(
+                        stage, project, version, prepared,
+                        request.authenticated_userid)
+                try:
+                    xom.config.hook.devpiserver_on_upload_sync(
+                        log=request.log,
+                        application_url=request.application_url,
+                        stage=stage, project=project, version=version)
+                except Exception as e:
+                    threadlog.warn("batch upload sync hook failed: %s", e)
+            except batch.BatchError as e:
+                abort_submit(request, e.code, str(e))
+        finally:
+            batch._cleanup_prepared(prepared)
+            if tmpdir is not None:
+                batch._remove_tempdir(tmpdir)
+        result = {
+            "project": project,
+            "version": version,
+            "created": created,
+            "files": [link.basename for link in links],
+        }
+        return apiresult(
+            200 if not created else 201,
+            "batch release stored" if created
+            else "identical batch release already stored",
+            result=result,
+            type="wheelbatch")
 
     def _get_versiondata_from_form(self, stage, form, skip_missing=False):
         metadata = {}
